@@ -1,0 +1,3 @@
+#!/bin/sh
+
+assh wrapper ssh -- -o VisualHostKey=no az.wsl "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -Command Get-Clipboard" | sed 's/^M$//' | pbcopy

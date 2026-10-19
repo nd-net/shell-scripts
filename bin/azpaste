@@ -1,0 +1,3 @@
+#!/bin/sh
+
+pbpaste | sed 's/$/^M/' | assh wrapper ssh -- -o VisualHostKey=no az.wsl "/mnt/c/Windows/System32/clip.exe"
