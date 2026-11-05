@@ -1,3 +1,17 @@
 #!/bin/sh
+# Copy stdin to the clipboard of the Windows host behind az.wsl, like pbcopy.
+#   e.g. pbpaste | azcopy
+#
+# The text travels as base64 of UTF-8 so neither the Windows console code
+# page (CP850) nor any shell layer can mangle umlauts; LF becomes CRLF.
 
-assh wrapper ssh -- -o VisualHostKey=no az.wsl "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -Command Get-Clipboard" | sed 's/^M$//' | pbcopy
+ps='$ProgressPreference = "SilentlyContinue"
+$t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))
+if ($t) { Set-Clipboard -Value $t }'
+# -EncodedCommand takes base64 of UTF-16LE, which survives ssh + bash quoting
+enc=$(printf '%s' "$ps" | iconv -f UTF-8 -t UTF-16LE | base64)
+
+perl -pe 's/\r?\n/\r\n/g' \
+    | base64 \
+    | assh wrapper ssh -- -o VisualHostKey=no az.wsl \
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -EncodedCommand $enc"

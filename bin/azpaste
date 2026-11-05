@@ -1,3 +1,18 @@
 #!/bin/sh
+# Write the clipboard of the Windows host behind az.wsl to stdout, like pbpaste.
+#   e.g. azpaste | pbcopy
+#
+# The text travels as base64 of UTF-8 so neither the Windows console code
+# page (CP850) nor any shell layer can mangle umlauts; CRLF becomes LF.
 
-pbpaste | sed 's/$/^M/' | assh wrapper ssh -- -o VisualHostKey=no az.wsl "/mnt/c/Windows/System32/clip.exe"
+ps='$ProgressPreference = "SilentlyContinue"
+$t = Get-Clipboard -Raw
+if ($t) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t)) }'
+# -EncodedCommand takes base64 of UTF-16LE, which survives ssh + bash quoting
+enc=$(printf '%s' "$ps" | iconv -f UTF-8 -t UTF-16LE | base64)
+
+assh wrapper ssh -- -o VisualHostKey=no az.wsl \
+    "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -EncodedCommand $enc" \
+    < /dev/null \
+    | base64 -d \
+    | perl -pe 's/\r\n/\n/g'
