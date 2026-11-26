@@ -11,6 +11,7 @@ Small shell scripts for various purposes:
 * `disable-siri-ui`: Disables the UI for Siri in menus and text fields on macOS 27
 * `extract`: extract compressed files of various formats (zip, rar, bz2, tar+...)
 * `find-apps`: find macOS apps using mdfind
+* `ics-import`: import an iCalendar file (or stdin) into a macOS calendar via EventKit, replacing events with the same UID; `--prune` also removes events of the same UID domain that are no longer in the input (Swift script)
 * `jenkins-env`: convert the (text) content of Jenkins's "Environment variables" page into commands that can be used to set the environment
 * `jail-sh`: run a shell inside a FreeBSD jail
 * `json-merge-patch`: Diff JSON files, or patch a JSON file with an existing diff,

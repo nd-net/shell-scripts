@@ -1,0 +1,533 @@
+#!/usr/bin/env swift
+// ics-import: upsert the events of an iCalendar file into a macOS calendar.
+//
+// Events are matched by their iCalendar UID: an event whose UID already exists
+// in the target calendar is updated in place, every other event is created
+// with that UID. Events in the calendar that are not in the input are left
+// alone, unless --prune is given.
+//
+// EventKit has no public API for choosing the UID of a new event, so new events
+// get it through the private `setUniqueID:` selector. If a macOS update removes
+// that selector, the tool refuses to create events instead of creating ones
+// that a later run could not match (and would therefore duplicate).
+
+import EventKit
+import Foundation
+
+// MARK: - Options
+
+struct Options {
+    var calendarName: String?
+    var accountName: String?
+    var isPruning = false
+    var isDryRun = false
+    var isVerbose = false
+    var inputPath: String?
+}
+
+let usage = """
+    usage: ics-import -c CALENDAR [-a ACCOUNT] [--prune] [-n] [-v] [FILE]
+
+    Import the events of an iCalendar file (or standard input) into a calendar,
+    replacing events with the same UID.
+
+      -c, --calendar NAME   title of the target calendar (required)
+      -a, --account NAME    account of the calendar, e.g. iCloud, if the
+                            title is ambiguous
+          --prune           also delete events in the target calendar that lie
+                            within the input's date span and share a UID domain
+                            (the part after "@") with the input, but whose UID
+                            is not in the input
+      -n, --dry-run         only report what would change
+      -v, --verbose         list every created, updated and deleted event
+      -h, --help            show this help
+
+    example:
+      ics-import -c Family school.ics
+    """
+
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("ics-import: \(message)\n".utf8))
+    exit(1)
+}
+
+func warn(_ message: String) {
+    FileHandle.standardError.write(Data("ics-import: warning: \(message)\n".utf8))
+}
+
+func parseOptions(_ arguments: [String]) -> Options {
+    var options = Options()
+    var remaining = arguments[...]
+    func value(for flag: String) -> String {
+        guard let value = remaining.popFirst() else { fail("\(flag) needs a value") }
+        return value
+    }
+    while let argument = remaining.popFirst() {
+        switch argument {
+        case "-c", "--calendar": options.calendarName = value(for: argument)
+        case "-a", "--account": options.accountName = value(for: argument)
+        case "--prune": options.isPruning = true
+        case "-n", "--dry-run": options.isDryRun = true
+        case "-v", "--verbose": options.isVerbose = true
+        case "-h", "--help":
+            print(usage)
+            exit(0)
+        case "-":
+            options.inputPath = nil
+        case _ where argument.hasPrefix("-"):
+            fail("unknown option \(argument)\n\n\(usage)")
+        default:
+            guard options.inputPath == nil else { fail("only one input file is supported") }
+            options.inputPath = argument
+        }
+    }
+    guard options.calendarName != nil else { fail("missing --calendar\n\n\(usage)") }
+    return options
+}
+
+// MARK: - iCalendar parsing
+
+struct ContentLine {
+    let name: String
+    let parameters: [String: String]
+    let value: String
+}
+
+enum ICSDate {
+    /// A `VALUE=DATE` value: a whole day without a time zone.
+    case day(DateComponents)
+    /// A date-time; a nil time zone is a floating time (local time).
+    case time(Date, TimeZone?)
+}
+
+struct ICSEvent {
+    let uid: String
+    var start: ICSDate
+    var end: ICSDate?
+    var summary = ""
+    var notes: String?
+    var location: String?
+    var url: URL?
+    var isTransparent = false
+}
+
+struct ICSError: Error {
+    let message: String
+}
+
+extension ContentLine {
+    /// Splits `NAME;PARAM=a;PARAM2="b:c":value` at the first colon outside quotes.
+    init?(_ line: String) {
+        var isQuoted = false
+        guard let colon = line.firstIndex(where: { character in
+            if character == "\"" { isQuoted.toggle() }
+            return character == ":" && !isQuoted
+        }) else { return nil }
+        var parts = line[..<colon].split(separator: ";", omittingEmptySubsequences: false)
+        name = parts.removeFirst().uppercased()
+        guard name.wholeMatch(of: #/[A-Za-z0-9-]+/#) != nil else {
+            return nil
+        }
+        var parameters: [String: String] = [:]
+        for part in parts {
+            let pair = part.split(separator: "=", maxSplits: 1)
+            guard pair.count == 2 else { continue }
+            parameters[pair[0].uppercased()] = pair[1].trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        }
+        self.parameters = parameters
+        value = String(line[line.index(after: colon)...])
+    }
+
+    var text: String {
+        var result = ""
+        var iterator = value.makeIterator()
+        while let character = iterator.next() {
+            guard character == "\\", let escaped = iterator.next() else {
+                result.append(character)
+                continue
+            }
+            result.append(escaped == "n" || escaped == "N" ? "\n" : escaped)
+        }
+        return result
+    }
+
+    func date() throws -> ICSDate {
+        let raw = value.trimmingCharacters(in: .whitespaces)
+        if parameters["VALUE"] == "DATE" || raw.count == 8 {
+            // [0-9], not \d: Swift's \d also matches non-ASCII digits.
+            guard let match = raw.wholeMatch(of: #/([0-9]{4})([0-9]{2})([0-9]{2})/#) else {
+                throw ICSError(message: "invalid \(name) date \(raw)")
+            }
+            let components = DateComponents(year: Int(match.1), month: Int(match.2), day: Int(match.3))
+            // isValidDate rejects e.g. month 13 instead of rolling it over into the next year.
+            guard components.isValidDate(in: .current) else {
+                throw ICSError(message: "invalid \(name) date \(raw)")
+            }
+            return .day(components)
+        }
+        let isUTC = raw.hasSuffix("Z")
+        let localTime = isUTC ? raw.dropLast() : raw[...]
+        guard localTime.count == 15 else { throw ICSError(message: "invalid \(name) date-time \(raw)") }
+        var timeZone: TimeZone?
+        if isUTC {
+            timeZone = TimeZone(identifier: "UTC")
+        } else if let identifier = parameters["TZID"] {
+            guard let zone = TimeZone(identifier: identifier) else {
+                throw ICSError(message: "unknown TZID \(identifier) in \(name)")
+            }
+            timeZone = zone
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd'T'HHmmss"
+        formatter.timeZone = timeZone ?? .current
+        guard let date = formatter.date(from: String(localTime)) else {
+            throw ICSError(message: "invalid \(name) date-time \(raw)")
+        }
+        return .time(date, timeZone)
+    }
+}
+
+/// Properties whose meaning this tool cannot represent; an event using one is
+/// rejected rather than imported incompletely.
+let unsupportedPropertyNames: Set = ["DURATION", "RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"]
+
+/// Unfolds on the raw bytes, because a folding encoder may split a multi-byte
+/// UTF-8 sequence across two physical lines.
+func unfoldedLines(_ data: Data) throws -> [String] {
+    var bytes: [UInt8] = []
+    bytes.reserveCapacity(data.count)
+    var index = data.startIndex
+    while index < data.endIndex {
+        let byte = data[index]
+        if byte == 0x0D, data.index(after: index) < data.endIndex, data[data.index(after: index)] == 0x0A {
+            index = data.index(after: index)
+            continue
+        }
+        if byte == 0x0A {
+            let next = data.index(after: index)
+            if next < data.endIndex, data[next] == 0x20 || data[next] == 0x09 {
+                index = data.index(after: next)
+                continue
+            }
+        }
+        bytes.append(byte)
+        index = data.index(after: index)
+    }
+    guard let text = String(bytes: bytes, encoding: .utf8) else {
+        throw ICSError(message: "input is not valid UTF-8")
+    }
+    return text.split(separator: "\n").map(String.init)
+}
+
+/// Parses one or more concatenated VCALENDAR objects. The structure is checked
+/// strictly, so that truncated input (e.g. from a producer that died mid-pipe)
+/// fails instead of silently importing only the events that were complete.
+func parseEvents(_ data: Data) throws -> [ICSEvent] {
+    var events: [ICSEvent] = []
+    var openComponents: [String] = []
+    var properties: [String: ContentLine] = [:]
+    for (index, line) in try unfoldedLines(data).enumerated() {
+        let position = "content line \(index + 1)"
+        guard let contentLine = ContentLine(line) else {
+            throw ICSError(message: "\(position) is not NAME:VALUE: \(line.prefix(60))")
+        }
+        let component = contentLine.value.uppercased()
+        switch contentLine.name {
+        case "BEGIN":
+            switch (openComponents.last, component) {
+            case (nil, "VCALENDAR"), ("VCALENDAR", "VEVENT"):
+                break
+            case (nil, _):
+                throw ICSError(message: "\(position): expected BEGIN:VCALENDAR, found BEGIN:\(component)")
+            case (_, "VCALENDAR"), (_, "VEVENT"):
+                throw ICSError(message: "\(position): BEGIN:\(component) inside \(openComponents.last!)")
+            default:
+                break  // e.g. a VALARM inside an event, or a VTIMEZONE
+            }
+            if component == "VEVENT" { properties = [:] }
+            openComponents.append(component)
+        case "END":
+            guard openComponents.last == component else {
+                let expected = openComponents.last.map { "END:\($0)" } ?? "BEGIN:VCALENDAR"
+                throw ICSError(message: "\(position): expected \(expected), found END:\(component)")
+            }
+            openComponents.removeLast()
+            if component == "VEVENT" { events.append(try event(from: properties)) }
+        default:
+            guard let current = openComponents.last else {
+                throw ICSError(message: "\(position): expected BEGIN:VCALENDAR, found \(contentLine.name)")
+            }
+            if current == "VEVENT", properties[contentLine.name] == nil {
+                properties[contentLine.name] = contentLine
+            }
+        }
+    }
+    if let unterminated = openComponents.last {
+        throw ICSError(message: "input ends inside \(unterminated), missing END:\(unterminated) (truncated?)")
+    }
+    return events
+}
+
+/// Builds an event from its properties. Throws for a missing UID or DTSTART,
+/// for values it cannot parse, and for properties it cannot represent; other
+/// properties (DTSTAMP, SEQUENCE, X-…) carry nothing to import and are ignored.
+func event(from properties: [String: ContentLine]) throws -> ICSEvent {
+    guard let uid = properties["UID"]?.value, !uid.isEmpty else {
+        throw ICSError(message: "event without UID")
+    }
+    do {
+        guard let startLine = properties["DTSTART"] else { throw ICSError(message: "no DTSTART") }
+        var event = ICSEvent(uid: uid, start: try startLine.date())
+        for (name, line) in properties {
+            switch name {
+            case "DTEND":
+                event.end = try line.date()
+            case "SUMMARY":
+                event.summary = line.text
+            case "DESCRIPTION":
+                event.notes = line.text
+            case "LOCATION":
+                event.location = line.text
+            case "URL":
+                guard let url = URL(string: line.value) else { throw ICSError(message: "invalid URL \(line.value)") }
+                event.url = url
+            case "TRANSP":
+                switch line.value.uppercased() {
+                case "TRANSPARENT": event.isTransparent = true
+                case "OPAQUE": event.isTransparent = false
+                default: throw ICSError(message: "invalid TRANSP \(line.value)")
+                }
+            case _ where unsupportedPropertyNames.contains(name):
+                throw ICSError(message: "\(name) is not supported")
+            default:
+                break
+            }
+        }
+        if let end = event.end {
+            guard end.isDay == event.start.isDay else {
+                throw ICSError(message: "DTSTART and DTEND must both be dates or both be date-times")
+            }
+            let startDate = event.start.startOfSpan(in: .current)
+            let endDate = end.startOfSpan(in: .current)
+            // DTEND is exclusive: a one-day event ends at the next midnight.
+            guard end.isDay ? endDate > startDate : endDate >= startDate else {
+                throw ICSError(message: "DTEND is not after DTSTART")
+            }
+        }
+        return event
+    } catch let error as ICSError {
+        throw ICSError(message: "event \(uid): \(error.message)")
+    }
+}
+
+// MARK: - Mapping to EventKit
+
+extension ICSDate {
+    var isDay: Bool {
+        switch self {
+        case .day: true
+        case .time: false
+        }
+    }
+
+    var timeZone: TimeZone? {
+        switch self {
+        case .day: nil
+        case .time(_, let timeZone): timeZone
+        }
+    }
+
+    func startOfSpan(in calendar: Calendar) -> Date {
+        switch self {
+        case .day(let components): calendar.date(from: components)!
+        case .time(let date, _): date
+        }
+    }
+}
+
+extension ICSEvent {
+    var domain: String? {
+        uid.split(separator: "@").count == 2 ? String(uid.split(separator: "@")[1]) : nil
+    }
+
+    /// The span as EventKit stores it: an all-day event ends one second
+    /// before the exclusive DTEND midnight.
+    func span(in calendar: Calendar) -> (start: Date, end: Date) {
+        let start = self.start.startOfSpan(in: calendar)
+        switch (self.start, end) {
+        case (.day, let end?):
+            return (start, end.startOfSpan(in: calendar).addingTimeInterval(-1))
+        case (.day, nil):
+            return (start, calendar.date(byAdding: .day, value: 1, to: start)!.addingTimeInterval(-1))
+        case (.time, let end?):
+            return (start, end.startOfSpan(in: calendar))
+        case (.time, nil):
+            return (start, start)
+        }
+    }
+
+    /// Copies the fields into `target` and reports whether anything changed.
+    func apply(to target: EKEvent, calendar: Calendar) -> Bool {
+        let span = span(in: calendar)
+        let availability: EKEventAvailability = isTransparent ? .free : .busy
+        var isChanged = false
+        func set<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<EKEvent, Value>, _ value: Value) {
+            if target[keyPath: keyPath] != value {
+                target[keyPath: keyPath] = value
+                isChanged = true
+            }
+        }
+        set(\.title, summary)
+        set(\.notes, notes)
+        set(\.location, location)
+        set(\.url, url)
+        set(\.isAllDay, start.isDay)
+        set(\.startDate, span.start)
+        set(\.endDate, span.end)
+        if !start.isDay { set(\.timeZone, start.timeZone) }
+        if target.availability != .notSupported { set(\.availability, availability) }
+        return isChanged
+    }
+}
+
+let setUniqueIDSelector = NSSelectorFromString("setUniqueID:")
+
+func newEvent(_ source: ICSEvent, in calendar: EKCalendar, store: EKEventStore) -> EKEvent {
+    let event = EKEvent(eventStore: store)
+    event.calendar = calendar
+    guard event.responds(to: setUniqueIDSelector) else {
+        fail("this macOS version no longer offers setUniqueID:, cannot create \(source.uid) with its UID")
+    }
+    event.perform(setUniqueIDSelector, with: source.uid)
+    return event
+}
+
+// MARK: - Main
+
+let options = parseOptions(Array(CommandLine.arguments.dropFirst()))
+
+let input: Data
+do {
+    input = try options.inputPath.map { try Data(contentsOf: URL(fileURLWithPath: $0)) }
+        ?? FileHandle.standardInput.readDataToEndOfFile()
+} catch {
+    fail("cannot read \(options.inputPath ?? "standard input"): \(error.localizedDescription)")
+}
+
+let events: [ICSEvent]
+do {
+    events = try parseEvents(input)
+} catch let error as ICSError {
+    fail(error.message)
+} catch {
+    fail(error.localizedDescription)
+}
+guard !events.isEmpty else { fail("no events in input") }
+let duplicateUIDs = Dictionary(grouping: events, by: \.uid).filter { $0.value.count > 1 }.keys
+guard duplicateUIDs.isEmpty else { fail("duplicate UIDs in input: \(duplicateUIDs.sorted().joined(separator: ", "))") }
+
+let store = EKEventStore()
+do {
+    guard try await store.requestFullAccessToEvents() else {
+        fail("no calendar access; allow it in System Settings › Privacy & Security › Calendars")
+    }
+} catch {
+    fail("cannot request calendar access: \(error.localizedDescription)")
+}
+
+let candidates = store.calendars(for: .event).filter {
+    $0.title == options.calendarName && (options.accountName == nil || $0.source.title == options.accountName)
+}
+guard candidates.count == 1, let targetCalendar = candidates.first else {
+    let available = store.calendars(for: .event).map { "\($0.source.title)/\($0.title)" }.sorted()
+    fail(candidates.isEmpty
+        ? "no calendar \(options.calendarName!); available: \(available.joined(separator: ", "))"
+        : "calendar \(options.calendarName!) is ambiguous, pick one with --account")
+}
+guard targetCalendar.allowsContentModifications else { fail("calendar \(targetCalendar.title) is read-only") }
+
+let calendar = Calendar.current
+var counts = (created: 0, updated: 0, unchanged: 0, deleted: 0, skipped: 0)
+
+func report(_ action: String, _ event: EKEvent) {
+    guard options.isVerbose else { return }
+    let day = event.startDate.formatted(date: .numeric, time: event.isAllDay ? .omitted : .shortened)
+    print("\(action) \(day) \(event.title ?? "") [\(event.calendarItemExternalIdentifier ?? "?")]")
+}
+
+func save(_ event: EKEvent) {
+    guard !options.isDryRun else { return }
+    do {
+        try store.save(event, span: .thisEvent, commit: false)
+    } catch {
+        fail("cannot save \(event.title ?? ""): \(error.localizedDescription)")
+    }
+}
+
+for source in events {
+    let matches = store.calendarItems(withExternalIdentifier: source.uid)
+        .compactMap { $0 as? EKEvent }
+        .filter { $0.calendar.calendarIdentifier == targetCalendar.calendarIdentifier }
+    if let existing = matches.first {
+        if matches.count > 1 { warn("\(matches.count) events with UID \(source.uid), updating the first") }
+        guard !existing.hasRecurrenceRules else {
+            warn("event \(source.uid) is recurring in the calendar, skipping it")
+            counts.skipped += 1
+            continue
+        }
+        if source.apply(to: existing, calendar: calendar) {
+            save(existing)
+            counts.updated += 1
+            report("updated", existing)
+        } else {
+            counts.unchanged += 1
+        }
+    } else {
+        let created = newEvent(source, in: targetCalendar, store: store)
+        _ = source.apply(to: created, calendar: calendar)
+        save(created)
+        counts.created += 1
+        report("created", created)
+    }
+}
+
+if options.isPruning {
+    let importedUIDs = Set(events.map(\.uid))
+    let domains = Set(events.compactMap(\.domain))
+    let spans = events.map { $0.span(in: calendar) }
+    let predicate = store.predicateForEvents(
+        withStart: spans.map(\.start).min()!,
+        end: spans.map(\.end).max()!,
+        calendars: [targetCalendar]
+    )
+    for event in store.events(matching: predicate) {
+        guard let uid = event.calendarItemExternalIdentifier, !importedUIDs.contains(uid),
+              let domain = uid.split(separator: "@").last, domains.contains(String(domain)),
+              !event.hasRecurrenceRules
+        else { continue }
+        if !options.isDryRun {
+            do {
+                try store.remove(event, span: .thisEvent, commit: false)
+            } catch {
+                fail("cannot delete \(event.title ?? ""): \(error.localizedDescription)")
+            }
+        }
+        counts.deleted += 1
+        report("deleted", event)
+    }
+}
+
+if !options.isDryRun {
+    do {
+        try store.commit()
+    } catch {
+        fail("cannot commit changes: \(error.localizedDescription)")
+    }
+}
+
+let summary = [
+    "\(counts.created) created", "\(counts.updated) updated", "\(counts.unchanged) unchanged",
+    options.isPruning ? "\(counts.deleted) deleted" : nil, counts.skipped > 0 ? "\(counts.skipped) skipped" : nil,
+].compactMap { $0 }.joined(separator: ", ")
+FileHandle.standardError.write(Data("\(options.isDryRun ? "dry run: " : "")\(targetCalendar.title): \(summary)\n".utf8))
